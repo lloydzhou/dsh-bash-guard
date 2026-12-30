@@ -156,9 +156,94 @@ function quoteStrip(command: string): { literal: string; expansible: string } {
   return { literal, expansible }
 }
 
+/** Expand a leading ~ or $HOME only when the home directory is known. */
+function expandHome(value: string, home: string): string | undefined {
+  const match = /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/.exec(value)
+  if (!match) return value
+  return home ? home + value.slice(match[0].length) : undefined
+}
+
+interface Heredoc { delimiter: string; quoted: boolean; stripTabs: boolean }
+/** Find heredoc operators on one line (outside quotes) and strip them from the command line. */
+function heredocsInLine(line: string): { clean: string; heredocs: Heredoc[] } | undefined {
+  const heredocs: Heredoc[] = []
+  let clean = ''
+  let quote = ''
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!
+    if (quote) {
+      clean += ch
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) { clean += line[++i]!; continue }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '\\') { clean += ch + (line[i + 1] ?? ''); i += 1; continue }
+    if (ch === '"' || ch === "'") { quote = ch; clean += ch; continue }
+    if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
+      let j = i + 2
+      let stripTabs = false
+      if (line[j] === '-') { stripTabs = true; j += 1 }
+      while (line[j] === ' ' || line[j] === '\t') j += 1
+      const start = j
+      let delimiter = ''
+      let quoted = false
+      let dquote = ''
+      while (j < line.length) {
+        const c = line[j]!
+        if (dquote) {
+          if (c === dquote) dquote = ''
+          else if (c !== '\\' || dquote === '"') delimiter += c
+          j += 1
+          continue
+        }
+        if (c === "'" || c === '"') { quoted = true; dquote = c; j += 1; continue }
+        if (c === '\\') { quoted = true; j += 1; if (j < line.length) delimiter += line[j]!; j += 1; continue }
+        if (/[\s;&|<>()]/.test(c)) break
+        delimiter += c
+        j += 1
+      }
+      if (j === start || !delimiter) return undefined
+      heredocs.push({ delimiter, quoted, stripTabs })
+      i = j - 1
+      continue
+    }
+    clean += ch
+  }
+  return { clean, heredocs }
+}
+/**
+ * Drop heredoc bodies: they are data, not commands. A quoted delimiter makes the
+ * body literal; an unquoted body still expands $/backticks/backslashes and stays
+ * unresolved. Undefined = syntax we do not support yet, leaving the 7777 verdict.
+ */
+function stripHeredocs(script: string): string | undefined {
+  if (!script.includes('<<')) return script
+  const lines = script.split('\n')
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const found = heredocsInLine(lines[i]!)
+    if (found === undefined) return undefined
+    if (!found.heredocs.length) { out.push(lines[i]!); continue }
+    out.push(found.clean)
+    for (const doc of found.heredocs) {
+      let closed = false
+      while (i + 1 < lines.length) {
+        i += 1
+        const raw = lines[i]!
+        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+        const candidate = doc.stripTabs ? line.replace(/^\t+/, '') : line
+        if (candidate === doc.delimiter) { closed = true; break }
+        if (!doc.quoted && /[$`\\]/.test(line)) return undefined
+      }
+      if (!closed) return undefined
+    }
+  }
+  return out.join('\n')
+}
+
 /**
  * Accumulate command segments, pipelines, path scopes, redirections and execution.
- * Opaque substitutions/heredocs/dynamic command names fail closed. This cannot
+ * Opaque substitutions/expanding heredocs/dynamic command names fail closed. This cannot
  * prove the effects of arbitrary programs, aliases, symlinks or shell functions.
  */
 export function classifyCommand(command: string, input?: ContextInput): Requirement {
@@ -166,56 +251,49 @@ export function classifyCommand(command: string, input?: ContextInput): Requirem
   const ctx = context(input)
   // Quoted segments are data, not syntax: single-quoted text never expands,
   // double-quoted text cannot contain control flow but still expands $/backticks.
-  const { literal, expansible } = quoteStrip(command)
+  const script = stripHeredocs(command) ?? command
+  const { literal, expansible } = quoteStrip(script)
   // Do not pretend to expand arbitrary shell code, variables, or process substitution.
-  if (/\$\(|`|[<>]\(|<<|\$\{|\$(?!HOME(?:\W|$))[A-Za-z_]/.test(expansible)) return '7777'
+  // '<<' is a heredoc only outside quotes (a grep "<<<<<<<" pattern is literal).
+  if (/\$\(|`|[<>]\(|\$\{|\$(?!HOME(?:\W|$))[A-Za-z_]/.test(expansible) || literal.includes('<<')) return '7777'
   // Branch-dependent shell control flow cannot be resolved by this scanner.
   if (/\b(?:if|then|else|elif|fi|for|while|until|case|esac|function)\b|[{}]/.test(literal)) return '7777'
-  const tokens = tokenize(command)
+  const tokens = tokenize(script)
   if (!tokens) return '7777'
-  // cd only pins the cwd reliably when it leads the chain: a cd that runs
-  // after another segment may never execute (&&/||), making later cwd
-  // unknowable. A leading cd is deterministic and tracked segment by segment.
-  {
-    let segmentIndex = 0
-    for (const token of tokens) {
-      if (token.operator) {
-        if (/[;&|()]/.test(token.text)) segmentIndex += 1
-        continue
-      }
-      if (token.text === 'cd' && segmentIndex > 0) return '7777'
-    }
-  }
   let mask = 0
   let segment: Token[] = []
   let networkSeen = false, networkExecution = false
-  let cwd = ctx.cwd
-  const scan = (): void => {
-    if (!segment.length) return
+  // A leading cd is deterministic. A cd in a later segment may or may not have
+  // run (&&/||/;), so following segments are priced under every cwd the chain
+  // can still be in; both are required.
+  let cwds = [ctx.cwd]
+  let firstSegment = true
+  let tooManyCwds = false
+  const scan = (input: Token[], cwd: string): { mask: number; cwdAfter?: string } => {
     const local = { ...ctx, cwd }
+    let m = 0
     const words: string[] = []
-    for (let i = 0; i < segment.length; i += 1) {
-      const token = segment[i]!
+    for (let i = 0; i < input.length; i += 1) {
+      const token = input[i]!
       if (token.operator && /[<>]/.test(token.text)) {
-        const next = segment[++i]
-        if (!next || next.operator) { mask |= 0o7777; continue }
+        const next = input[++i]
+        if (!next || next.operator) { m |= 0o7777; continue }
         if (token.text.endsWith('&') && /^(?:\d+|-)$/.test(next.text)) continue
         const permissions = token.text.includes('<>') ? 6 : token.text.includes('>') ? 2 : 4
-        mask |= pathMask(next.text, permissions, local)
+        m |= pathMask(next.text, permissions, local)
       } else if (!token.operator) words.push(token.text)
     }
-    segment = []
     while (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
       // Environment overrides can change executable lookup / shell startup semantics.
-      if (/^(?:PATH|BASH_ENV|ENV|SHELLOPTS|LD_|DYLD_)/.test(words[0])) mask |= 0o7777
+      if (/^(?:PATH|BASH_ENV|ENV|SHELLOPTS|LD_|DYLD_)/.test(words[0])) m |= 0o7777
       words.shift()
     }
     while (['command', 'builtin', 'exec', 'env', 'nohup', 'timeout'].includes(words[0] ?? '')) {
       words.shift()
       while (words[0]?.startsWith('-') || /^\d+$/.test(words[0] ?? '') || /^[A-Za-z_]\w*=/.test(words[0] ?? '')) words.shift()
     }
-    if (!words.length) return
-    if (words[0]!.startsWith('-') || /[?*\[\]$]/.test(words[0]!)) { mask |= 0o7777; return }
+    if (!words.length) return { mask: m }
+    if (words[0]!.startsWith('-') || /[?*\[\]$]/.test(words[0]!)) { m |= 0o7777; return { mask: m } }
     const executable = words[0]!
     const cmd = path.basename(executable).toLowerCase()
     const args = words.slice(1)
@@ -224,31 +302,31 @@ export function classifyCommand(command: string, input?: ContextInput): Requirem
     const network = NETWORK.test(cmd) || git && /^(?:clone|fetch|pull|ls-remote|push)$/.test(sub) || args.some(arg => /^https?:\/\//i.test(arg))
     if (network) {
       networkSeen = true
-      if (!(git && sub === 'push')) mask |= bit('network', 4)
-      if (['ssh', 'scp', 'sftp', 'rsync', 'ftp', 'nc', 'ncat', 'netcat', 'telnet'].includes(cmd)) mask |= bit('network', 2)
-      if (cmd === 'ssh') { mask |= bit('network', 1); networkExecution = true }
-      if (git && sub === 'push' || cmd === 'curl' && args.some(arg => /^(?:-[dFTX]|--(?:data|json|form|upload-file|request))(?:$|[=A-Z])/.test(arg))) mask |= bit('network', 2)
+      if (!(git && sub === 'push')) m |= bit('network', 4)
+      if (['ssh', 'scp', 'sftp', 'rsync', 'ftp', 'nc', 'ncat', 'netcat', 'telnet'].includes(cmd)) m |= bit('network', 2)
+      if (cmd === 'ssh') { m |= bit('network', 1); networkExecution = true }
+      if (git && sub === 'push' || cmd === 'curl' && args.some(arg => /^(?:-[dFTX]|--(?:data|json|form|upload-file|request))(?:$|[=A-Z])/.test(arg))) m |= bit('network', 2)
     }
-    if (/^(?:sudo|su|doas|shutdown|reboot|halt|poweroff)$/.test(cmd)) mask |= bit('system', 1)
+    if (/^(?:sudo|su|doas|shutdown|reboot|halt|poweroff)$/.test(cmd)) m |= bit('system', 1)
     if (['sudo', 'su', 'doas'].includes(cmd) && args.length && !['echo', 'printf', 'true', 'false', ':', 'pwd'].includes(args[0]!)) {
       // Options such as sudo -u require command-specific parsing; do not guess.
-      mask |= args[0]!.startsWith('-') ? 0o7777 : Number.parseInt(classifyCommand(args.map(arg => JSON.stringify(arg)).join(' '), local), 8)
+      m |= args[0]!.startsWith('-') ? 0o7777 : Number.parseInt(classifyCommand(args.map(arg => JSON.stringify(arg)).join(' '), local), 8)
     }
-    if (/^(?:mkfs.*|fdisk|diskutil|mount|umount)$/.test(cmd)) mask |= bit('system', 2)
+    if (/^(?:mkfs.*|fdisk|diskutil|mount|umount)$/.test(cmd)) m |= bit('system', 2)
     const interpreter = INTERPRETERS.test(cmd)
     if (interpreter) {
-      mask |= pathMask('.', 1, local)
+      m |= pathMask('.', 1, local)
       networkExecution = true
       const inline = args.findIndex(arg => /^-[^-]*c/.test(arg))
-      if (inline >= 0 && args[inline + 1] !== undefined && /^(?:ba|z|da|k)?sh$|^eval$/.test(cmd)) mask |= Number.parseInt(classifyCommand(args[inline + 1]!, local), 8)
-      if (['eval', 'source', '.'].includes(cmd) && args.length) mask |= cmd === 'eval' ? Number.parseInt(classifyCommand(args.join(' '), local), 8) : pathMask(args[0]!, 1, local)
+      if (inline >= 0 && args[inline + 1] !== undefined && /^(?:ba|z|da|k)?sh$|^eval$/.test(cmd)) m |= Number.parseInt(classifyCommand(args[inline + 1]!, local), 8)
+      if (['eval', 'source', '.'].includes(cmd) && args.length) m |= cmd === 'eval' ? Number.parseInt(classifyCommand(args.join(' '), local), 8) : pathMask(args[0]!, 1, local)
     }
     const build = /^(?:make|gmake|cmake|ninja)$/.test(cmd) || /^(?:npm|pnpm|yarn|bun)$/.test(cmd) && /^(?:run|test|exec|dlx|install|add|publish)$/.test(sub) || /^(?:cargo|go)$/.test(cmd) && /^(?:test|build|run|install)$/.test(sub)
     const mutation = MUTATORS.has(cmd) || git && GIT_WRITE.test(sub) || build && !/^(?:make|gmake|cmake|ninja)$/.test(cmd) && /^(?:test|build|install|add)$/.test(sub) || cmd === 'sed' && args.some(arg => /^-i|^--in-place/.test(arg)) || cmd === 'find' && args.includes('-delete')
-    if (build || git && GIT_EXEC.test(sub)) mask |= pathMask('.', 1, local)
-    if (/^(?:npm|pnpm|yarn|bun|pip\d*|brew|apt(?:-get)?)$/.test(cmd) && /^(?:install|add|publish)$/.test(sub)) mask |= bit('network', sub === 'publish' ? 2 : 4)
+    if (build || git && GIT_EXEC.test(sub)) m |= pathMask('.', 1, local)
+    if (/^(?:npm|pnpm|yarn|bun|pip\d*|brew|apt(?:-get)?)$/.test(cmd) && /^(?:install|add|publish)$/.test(sub)) m |= bit('network', sub === 'publish' ? 2 : 4)
     let pathSeen = false
-    if (executable.includes('/')) { mask |= pathMask(executable, 1, local); pathSeen = true }
+    if (executable.includes('/')) { m |= pathMask(executable, 1, local); pathSeen = true }
     // Read/write tools conservatively require both operations on explicit operands,
     // as in the reference scanner. Redirection destinations are write-only.
     const permissions = mutation ? 6 : 4
@@ -257,7 +335,7 @@ export function classifyCommand(command: string, input?: ContextInput): Requirem
       if (/^https?:\/\//i.test(arg)) continue
       if ((cmd === 'curl' && /^(?:-o|--output|-T|--upload-file)$/.test(arg)) || cmd === 'wget' && /^(?:-O|--output-document)$/.test(arg)) {
         const target = args[++i]
-        if (target) mask |= pathMask(target, /^(?:-T|--upload-file)$/.test(arg) ? 4 : 2, local)
+        if (target) m |= pathMask(target, /^(?:-T|--upload-file)$/.test(arg) ? 4 : 2, local)
         continue
       }
       if (arg.startsWith('-')) {
@@ -265,31 +343,56 @@ export function classifyCommand(command: string, input?: ContextInput): Requirem
         if (!optionPath) continue
         arg = optionPath
       }
-      if (/^of=/.test(arg)) { mask |= pathMask(arg.slice(3), 2, local); pathSeen = true; continue }
-      if (/^if=/.test(arg)) { mask |= pathMask(arg.slice(3), 4, local); pathSeen = true; continue }
+      if (/^of=/.test(arg)) { m |= pathMask(arg.slice(3), 2, local); pathSeen = true; continue }
+      if (/^if=/.test(arg)) { m |= pathMask(arg.slice(3), 4, local); pathSeen = true; continue }
       const explicit = /^(?:\/|\.\.?\/|~|\$HOME)/.test(arg) || SENSITIVE.test(arg)
       if (explicit || READERS.has(cmd) || MUTATORS.has(cmd)) {
         // Search expressions without path syntax are not filesystem targets.
         if (['grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk'].includes(cmd) && i === 0 && !explicit) continue
-        mask |= pathMask(arg, permissions, local); pathSeen = true
+        m |= pathMask(arg, permissions, local); pathSeen = true
       }
-      if (interpreter && i === 0 && !arg.startsWith('-') && !explicit) mask |= pathMask(arg, 1, local)
+      if (interpreter && i === 0 && !arg.startsWith('-') && !explicit) m |= pathMask(arg, 1, local)
     }
-    if (mutation && !pathSeen) mask |= pathMask('.', 2, local)
+    if (mutation && !pathSeen) m |= pathMask('.', 2, local)
+    let cwdAfter: string | undefined
     if (cmd === 'cd') {
       const target = args[0] ?? ctx.home
-      mask |= pathMask(target || '$UNKNOWN_HOME', 4, local)
-      if (!/[$~*?\[\]]/.test(target)) cwd = path.resolve(cwd, target)
-      else mask |= 0o7777
+      m |= pathMask(target || '$UNKNOWN_HOME', 4, local)
+      const expanded = expandHome(target, ctx.home)
+      if (expanded !== undefined && !/[$*?\[\]]/.test(expanded)) cwdAfter = path.resolve(cwd, expanded)
+      else m |= 0o7777
     }
     // Unknown local programs can execute code; never classify them as mere reads.
-    if (!executable.includes('/') && !READERS.has(cmd) && !MUTATORS.has(cmd) && !interpreter && !build && !git && !NETWORK.test(cmd) && !['echo', 'printf', 'pwd', 'true', 'false', ':', 'test', '[', 'cd'].includes(cmd) && !/^(?:sudo|su|doas|shutdown|reboot|halt|poweroff|mkfs.*|fdisk|diskutil|mount|umount)$/.test(cmd)) mask |= pathMask('.', 1, local)
+    if (!executable.includes('/') && !READERS.has(cmd) && !MUTATORS.has(cmd) && !interpreter && !build && !git && !NETWORK.test(cmd) && !['echo', 'printf', 'pwd', 'true', 'false', ':', 'test', '[', 'cd'].includes(cmd) && !/^(?:sudo|su|doas|shutdown|reboot|halt|poweroff|mkfs.*|fdisk|diskutil|mount|umount)$/.test(cmd)) m |= pathMask('.', 1, local)
+    return { mask: m, cwdAfter }
+  }
+  const run = (): void => {
+    if (!segment.length || tooManyCwds) return
+    const current = segment
+    segment = []
+    const next = new Set<string>()
+    let moved = false
+    for (const cwd of cwds) {
+      const result = scan(current, cwd)
+      mask |= result.mask
+      next.add(cwd)
+      if (result.cwdAfter !== undefined) { next.add(result.cwdAfter); moved = true }
+    }
+    // Chained conditional cds can multiply the possible cwds; fail closed rather
+    // than let a crafted command fan the scan out.
+    if (next.size > 8) { tooManyCwds = true; return }
+    if (firstSegment && moved) {
+      const movedCwds = [...next].filter(cwd => cwd !== ctx.cwd)
+      cwds = movedCwds.length ? movedCwds : [...next]
+    } else cwds = [...next]
+    firstSegment = false
   }
   for (const token of tokens) {
-    if (token.operator && /^[;&|()]$|^&&$|^\|\|$/.test(token.text)) scan()
+    if (token.operator && /^[;&|()]$|^&&$|^\|\|$/.test(token.text)) run()
     else segment.push(token)
   }
-  scan()
+  run()
+  if (tooManyCwds) return '7777'
   if (networkSeen && networkExecution) mask |= bit('network', 1)
   return format(mask || bit('workspace', 4))
 }

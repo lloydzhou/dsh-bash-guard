@@ -106,8 +106,19 @@ describe('conservative shell accumulation (not an OS sandbox)', () => {
     ['rm -rf /*', '6000'], ['find / -delete', '6000'],
   ])('%s -> %s', (source, required) => { expect(command(source)).toBe(required) })
 
-  it.each(['cat "$UNRESOLVED/file"', '$(unknown)', 'cat <(unknown)', 'echo `unknown`', 'cat <<EOF\nx\nEOF', 'cat "unterminated', 'PATH=/other custom-program'])('fails closed on opaque shell syntax: %s', source => {
+  it.each(['cat "$UNRESOLVED/file"', '$(unknown)', 'cat <(unknown)', 'echo `unknown`', 'cat "unterminated', 'PATH=/other custom-program'])('fails closed on opaque shell syntax: %s', source => {
     expect(command(source)).toBe('7777')
+  })
+  it('treats a quoted heredoc body as data and keeps expanding heredocs unresolved', () => {
+    expect(command("cat > notes.md <<'EOF'\nhello $world\nEOF")).toBe('0002')
+    expect(command("python3 - <<'PY'\nprint('hi')\nPY")).toBe('0001')
+    expect(command("cat <<EOF\nliteral\nEOF")).toBe('0004')
+    expect(command("cat <<-EOF\n\tliteral\n\tEOF")).toBe('0004')
+    expect(command("cat <<EOF\nhello $USER\nEOF")).toBe('7777')
+    expect(command("cat <<'EOF'\nhello\n")).toBe('7777')
+  })
+  it('reads << inside quotes as literal text, not a heredoc', () => {
+    expect(command('grep -n "^<<<<<<<\\|^=======\\|^>>>>>>>" package-lock.json | head -10')).toBe('0004')
   })
   it('treats quoted keywords and braces as literal text, not shell syntax', () => {
     expect(command('git commit -m "fix for loop bug"')).toBe('0003')
@@ -124,12 +135,18 @@ describe('conservative shell accumulation (not an OS sandbox)', () => {
     expect(command('echo "pre $(cmd)"')).toBe('7777')
     expect(command('echo `x`')).toBe('7777')
   })
-  it('treats a leading cd as deterministic but still guards cds after other segments', () => {
+  it('treats a leading cd as deterministic and prices a later cd under every possible cwd', () => {
     expect(command('cd /tmp/x && echo hi')).toBe('0004')
     expect(command('cd /private/tmp/x && uv run pytest', )).toBe('0005')
-    expect(command('npm run build && cd dist && serve')).toBe('7777')
-    expect(command('cd a; cd b')).toBe('7777')
+    expect(command('npm run build && cd dist && serve')).toBe('0005')
+    expect(command('cd a; cd b')).toBe('0004')
     expect(command('cat /private/tmp/x')).toBe('0004')
+    expect(command('pwd && cd /Users/test/project/sub && cat file.txt')).toBe('0004')
+    expect(command('pwd && cd /etc && cat hosts')).toBe('4004')
+    expect(command('cd ~/project && ls')).toBe('0004')
+    expect(command('cd ~ && ls')).toBe('0400')
+    expect(command('cd $HOME/project && ls')).toBe('0004')
+    expect(command('cd a; cd b; cd c; cd d; cd e')).toBe('7777')
   })
   it('classifies real session work commands from the audit corpus', () => {
     // Real commands blocked as 7777 before the cd//private/tmp fixes; cwd is
